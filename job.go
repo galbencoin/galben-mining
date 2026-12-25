@@ -36,7 +36,7 @@ func (j *Job) Refresh(parent *state.View, pool *mempool.Pool, now uint64, interv
 }
 
 func Build(parent *state.View, pool *mempool.Pool, pk identity.PublicKey, pay identity.Address, deposits []*transaction.StakeDeposit, now uint64) (*Job, error) {
-	if parent == nil || len(deposits) > block.MaxTransactionsPerBlock-2 {
+	if parent == nil || len(deposits) > block.MaxTransactionsPerBlock-block.RewardPaymentCount {
 		return nil, block.ErrFormat
 	}
 	prev, ok := parent.Header(parent.Height())
@@ -121,6 +121,9 @@ func Build(parent *state.View, pool *mempool.Pool, pk identity.PublicKey, pay id
 		return nil, err
 	}
 	b := block.Block{Body: body, Header: h}
+	if err = b.CheckBody(); err != nil {
+		return nil, err
+	}
 	t, err := parent.Prepare(&b)
 	if err != nil {
 		return nil, err

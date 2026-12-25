@@ -3,6 +3,7 @@ package mining
 import (
 	"bytes"
 	"math/big"
+	"slices"
 	"sort"
 
 	"galben.org/node/internal/block"
@@ -108,8 +109,8 @@ func selectFrom(v *state.View, next func(bool) (transaction.Transaction, error),
 		return nil, err
 	}
 	var rejected []payment
-	// Each pass consumes new candidates. Retry displaced payments once
-	// with the credits supplied by later transfers and withdrawals.
+	var funds map[state.Address]*big.Int
+	// Each pass consumes new candidates.
 	for pass := 0; pass < maxPasses && len(selected) < slots; pass++ {
 		before := len(selected)
 		if err := fill(false, slots); err != nil {
@@ -121,23 +122,53 @@ func selectFrom(v *state.View, next func(bool) (transaction.Transaction, error),
 		if len(selected) == before && pass > 0 {
 			break
 		}
-		selected = settle(v, stakes, selected, &rejected)
+		selected, funds = settle(v, stakes, selected, &rejected, nil)
 	}
-	if len(selected) < slots && len(rejected) > 0 {
-		selected = append(selected, rejected[:min(slots-len(selected), len(rejected))]...)
-		selected = settle(v, stakes, selected, nil)
-	}
+	// Local selection policy only. Charge every candidate examined, including
+	// overlap between trials, independently of the consensus limits.
+	retryBudget := max(64, 2*(slots-len(selected)))
+	selected = retryRejected(v, selected, rejected, funds, slots, retryBudget)
 	// Preserve the template order of transfers followed by withdrawals.
 	sort.SliceStable(selected, func(i, j int) bool { return !selected[i].withdrawal && selected[j].withdrawal })
 	return ordered(stakes, selected), nil
 }
 
-func settle(v *state.View, stakes block.Body, selected []payment, rejected *[]payment) []payment {
+func retryRejected(v *state.View, selected, rejected []payment, funds map[state.Address]*big.Int, slots, budget int) []payment {
+	// Only transfers can be rejected by settlement. Stakes and reserved
+	// withdrawals are already reflected in funds and never run a second time.
+	for len(selected) < slots && len(rejected) > 0 && budget > 0 {
+		n := min(slots-len(selected), len(rejected), budget)
+		budget -= n
+		// settle clears and compacts its input. Keep both the original positions
+		// and the committed balances untouched until a group succeeds.
+		trial := slices.Clone(rejected[:n])
+		kept, changes := settle(v, nil, trial, nil, funds)
+		if len(kept) != 0 {
+			selected = append(selected, kept...)
+			for a, balance := range changes {
+				funds[a] = balance
+			}
+		} else if n == len(rejected) {
+			break
+		} else if n > 1 && budget >= len(rejected)-1 {
+			// Try a cycle spanning the window boundary without starving the tail.
+			n = 1
+		}
+		rejected = rejected[n:]
+	}
+	return selected
+}
+
+func settle(v *state.View, stakes block.Body, selected []payment, rejected *[]payment, base map[state.Address]*big.Int) ([]payment, map[state.Address]*big.Int) {
 	// Net credits before discarding unfunded spends. Removing a spend can
 	// invalidate downstream recipients, including members of a payment cycle.
 	funds := map[state.Address]*big.Int{}
 	balance := func(a state.Address) *big.Int {
 		if funds[a] == nil {
+			if n := base[a]; n != nil {
+				funds[a] = new(big.Int).Set(n)
+				return funds[a]
+			}
 			acc := v.Account(a)
 			funds[a] = monetary.Sum(acc.AvailableBalance, acc.LockedBalance, acc.ImmatureBalance)
 		}
@@ -199,7 +230,7 @@ func settle(v *state.View, stakes block.Body, selected []payment, rejected *[]pa
 			kept = append(kept, p)
 		}
 	}
-	return kept
+	return kept, funds
 }
 
 func ordered(stakes block.Body, selected []payment) block.Body {
