@@ -36,7 +36,12 @@ func (j *Job) Refresh(parent *state.View, pool *mempool.Pool, now uint64, interv
 }
 
 func Build(parent *state.View, pool *mempool.Pool, pk identity.PublicKey, pay identity.Address, deposits []*transaction.StakeDeposit, now uint64) (*Job, error) {
-	if parent == nil || len(deposits) > block.MaxTransactionsPerBlock-block.RewardPaymentCount {
+	if parent == nil {
+		return nil, block.ErrFormat
+	}
+	cfg := parent.Config()
+	rules := block.RulesFor(cfg)
+	if len(deposits) > rules.MaxTransactionsPerBlock-block.RewardPaymentCount || len(deposits) > (rules.MaxBlockSize-block.MinOrdinaryBlockSize)/transaction.StakeDepositSize {
 		return nil, block.ErrFormat
 	}
 	prev, ok := parent.Header(parent.Height())
@@ -46,17 +51,16 @@ func Build(parent *state.View, pool *mempool.Pool, pk identity.PublicKey, pay id
 	if now < prev.ActivationTimestamp {
 		return nil, protocol.ErrBeforeParent
 	}
-	activation, err := protocol.BlockInterval(block.MinimumBlockInterval).Activation(now)
+	activation, err := protocol.BlockInterval(rules.MinimumBlockInterval).Activation(now)
 	if err != nil {
 		return nil, err
 	}
-	cfg := parent.Config()
 	height := parent.Height() + 1
 	ancestors, err := parent.Ancestors()
 	if err != nil {
 		return nil, err
 	}
-	proof, err := asr.Generate(cfg.ChainID, pk, height, parent.Tip(), ancestors)
+	proof, err := asr.WindowSize(rules.ASRWindow).Generate(cfg.ChainID, pk, height, parent.Tip(), ancestors)
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +90,7 @@ func Build(parent *state.View, pool *mempool.Pool, pk identity.PublicKey, pay id
 	if err != nil {
 		return nil, err
 	}
-	extra, err = selectFrom(parent, entries.Next, extra, now, block.MaxTransactionsPerBlock-block.RewardPaymentCount-len(extra))
+	extra, err = selectFrom(parent, entries.Next, extra, now, rules.MaxTransactionsPerBlock-block.RewardPaymentCount-len(extra))
 	if err != nil {
 		return nil, err
 	}
@@ -121,7 +125,7 @@ func Build(parent *state.View, pool *mempool.Pool, pk identity.PublicKey, pay id
 		return nil, err
 	}
 	b := block.Block{Body: body, Header: h}
-	if err = b.CheckBody(); err != nil {
+	if err = b.CheckBodyWithRules(rules); err != nil {
 		return nil, err
 	}
 	t, err := parent.Prepare(&b)
@@ -181,8 +185,9 @@ func (j *Job) Seal(nonce Nonce, parent *state.View, signer block.Signer, now uin
 	if err = j.network.Consensus.Verify(b.Header.Height, fees, hash, b.Header.PowTarget); err != nil {
 		return nil, err
 	}
-	if err = b.Sign(j.network.ChainID, signer); err != nil {
+	rules := block.RulesFor(j.network)
+	if err = b.SignWithRules(j.network.ChainID, signer, rules); err != nil {
 		return nil, err
 	}
-	return b.MarshalBinary()
+	return b.MarshalWithRules(rules)
 }

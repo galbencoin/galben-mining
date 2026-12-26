@@ -50,7 +50,7 @@ func describe(tx transaction.Transaction) payment {
 }
 
 func selectBody(v *state.View, entries []transaction.Transaction, stakes block.Body, ts uint64) block.Body {
-	slots := block.MaxTransactionsPerBlock - block.RewardPaymentCount - len(stakes)
+	slots := block.RulesFor(v.Config()).MaxTransactionsPerBlock - block.RewardPaymentCount - len(stakes)
 	return selectSlots(v, entries, stakes, ts, slots)
 }
 
@@ -77,6 +77,8 @@ func selectSlots(v *state.View, entries []transaction.Transaction, stakes block.
 
 func selectFrom(v *state.View, next func(bool) (transaction.Transaction, error), stakes block.Body, ts uint64, slots int) (block.Body, error) {
 	const maxPasses = 16
+	rules := block.RulesFor(v.Config())
+	remaining := rules.MaxBlockSize - block.MinOrdinaryBlockSize - len(stakes)*transaction.StakeDepositSize
 	var selected []payment
 	reserves := map[state.ID]*big.Int{}
 	fill := func(withdrawal bool, limit int) error {
@@ -86,6 +88,10 @@ func selectFrom(v *state.View, next func(bool) (transaction.Transaction, error),
 				return err
 			}
 			if transaction.ValidateInBlock(tx, ts, v.Height()+1) != nil {
+				continue
+			}
+			size := block.TransactionSize(tx, rules)
+			if size > rules.MaxBlockSize || rules.MaxBlockSize < block.MaxBlockSize && size > remaining {
 				continue
 			}
 			if w, ok := tx.(*transaction.GenesisWithdrawal); ok {
@@ -100,11 +106,13 @@ func selectFrom(v *state.View, next func(bool) (transaction.Transaction, error),
 				}
 				left.Sub(left, w.Amount.Units())
 			}
+			// Keep space for rejected payments until the final retry pass.
+			remaining -= size
 			selected = append(selected, describe(tx))
 		}
 		return nil
 	}
-	reserved := min(slots, block.MaxTransactionsPerBlock*config.GenesisWithdrawalReservedPercent/100)
+	reserved := min(slots, rules.MaxTransactionsPerBlock*config.GenesisWithdrawalReservedPercent/100)
 	if err := fill(true, reserved); err != nil {
 		return nil, err
 	}
@@ -169,8 +177,7 @@ func settle(v *state.View, stakes block.Body, selected []payment, rejected *[]pa
 				funds[a] = new(big.Int).Set(n)
 				return funds[a]
 			}
-			acc := v.Account(a)
-			funds[a] = monetary.Sum(acc.AvailableBalance, acc.LockedBalance, acc.ImmatureBalance)
+			funds[a] = v.NextFunds(a)
 		}
 		return funds[a]
 	}
