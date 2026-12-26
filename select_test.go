@@ -24,14 +24,14 @@ func TestRefillAndStakeOwnership(t *testing.T) {
 	other := must(identity.GenerateKey())
 	chain := block.ChainID{1}
 	g := must(genesis.CreateGenesisBlock(chain, 0, key))
-	v := must(genesis.InitializeGenesisState(must(protocol.NewTestNetwork(chain, g.Hash)), must(g.MarshalBinary())))
+	v := must(genesis.InitializeGenesisState(protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: chain, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}}, must(g.MarshalBinary())))
 	ctx := g.Header.Context(chain)
-	amount := must(monetary.ParseGLB("1"))
+	amount := must(monetary.ParseGLB("0.1"))
 	fee := must(monetary.ParseGLB("0.0001"))
 	dest := transaction.Recipient{RecipientAddress: identity.Address{5}, Amount: amount}
 	a := must(transaction.NewTransfer(0, 20, other.PublicKey(), dest, fee))
 	b := must(transaction.NewTransfer(0, 20, key.PublicKey(), dest, fee))
-	w := must(transaction.NewGenesisWithdrawal(0, 20, must(ctx.Hash(g.Body[0])), transaction.Recipient{RecipientAddress: identity.DeriveAddress(key.PublicKey()), Amount: must(monetary.ParseGLB("2"))}))
+	w := must(transaction.NewGenesisWithdrawal(0, 20, must(ctx.Hash(g.Body[0])), transaction.Recipient{RecipientAddress: identity.DeriveAddress(key.PublicKey()), Amount: must(monetary.ParseGLB("0.2"))}))
 	backing := block.Body{a}
 	body := selectSlots(v, []transaction.Transaction{a, b, w}, backing[:0], 0, 2)
 	if len(body) != 2 || body[0] != b || body[1] != w || backing[0] != a {
@@ -43,7 +43,7 @@ func TestSharedWithdrawalReserve(t *testing.T) {
 	key := must(identity.GenerateKey())
 	chain := block.ChainID{1}
 	g := must(genesis.CreateGenesisBlock(chain, 0, key))
-	v := must(genesis.InitializeGenesisState(must(protocol.NewTestNetwork(chain, g.Hash)), must(g.MarshalBinary())))
+	v := must(genesis.InitializeGenesisState(protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: chain, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}}, must(g.MarshalBinary())))
 	ctx := g.Header.Context(chain)
 	source := must(ctx.Hash(g.Body[0]))
 	reserve, ok := v.Reserve(source)
@@ -64,10 +64,10 @@ func TestLastSlotAfterLateCredit(t *testing.T) {
 	funder := must(identity.GenerateKey())
 	chain := block.ChainID{1}
 	g := must(genesis.CreateGenesisBlock(chain, 0, funder))
-	v := must(genesis.InitializeGenesisState(must(protocol.NewTestNetwork(chain, g.Hash)), must(g.MarshalBinary())))
+	v := must(genesis.InitializeGenesisState(protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: chain, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}}, must(g.MarshalBinary())))
 	ctx := g.Header.Context(chain)
 	fee := must(monetary.ParseGLB("0.0001"))
-	dest := transaction.Recipient{RecipientAddress: identity.Address{5}, Amount: must(monetary.ParseGLB("1"))}
+	dest := transaction.Recipient{RecipientAddress: identity.Address{5}, Amount: must(monetary.ParseGLB("0.1"))}
 	var rejected []payment
 	for range 3 {
 		key := must(identity.GenerateKey())
@@ -77,8 +77,8 @@ func TestLastSlotAfterLateCredit(t *testing.T) {
 	sort.Slice(rejected, func(i, j int) bool {
 		return bytes.Compare(rejected[i].address[:], rejected[j].address[:]) < 0
 	})
-	w := must(transaction.NewGenesisWithdrawal(0, 20, must(ctx.Hash(g.Body[0])), transaction.Recipient{RecipientAddress: identity.DeriveAddress(funder.PublicKey()), Amount: must(monetary.ParseGLB("10"))}))
-	credit := must(transaction.NewTransfer(1, 20, funder.PublicKey(), transaction.Recipient{RecipientAddress: rejected[1].address, Amount: must(monetary.ParseGLB("2"))}, fee))
+	w := must(transaction.NewGenesisWithdrawal(0, 20, must(ctx.Hash(g.Body[0])), transaction.Recipient{RecipientAddress: identity.DeriveAddress(funder.PublicKey()), Amount: must(monetary.ParseGLB("0.9"))}))
+	credit := must(transaction.NewTransfer(1, 20, funder.PublicKey(), transaction.Recipient{RecipientAddress: rejected[1].address, Amount: must(monetary.ParseGLB("0.2"))}, fee))
 	other := must(transaction.NewTransfer(0, 20, funder.PublicKey(), dest, fee))
 	entries := []transaction.Transaction{rejected[0].tx, rejected[1].tx, rejected[2].tx, credit, other, w}
 	body := selectSlots(v, entries, nil, 1, 4)
@@ -102,15 +102,15 @@ func TestRetryFundingCycle(t *testing.T) {
 	a, b := must(identity.GenerateKey()), must(identity.GenerateKey())
 	chain := block.ChainID{1}
 	g := must(genesis.CreateGenesisBlock(chain, 0, a))
-	v := must(genesis.InitializeGenesisState(must(protocol.NewTestNetwork(chain, g.Hash)), must(g.MarshalBinary())))
+	v := must(genesis.InitializeGenesisState(protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: chain, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}}, must(g.MarshalBinary())))
 	ctx := g.Header.Context(chain)
 	source := must(ctx.Hash(g.Body[0]))
 	address := func(k *identity.PrivateKey) identity.Address { return identity.DeriveAddress(k.PublicKey()) }
 	credit := func(k *identity.PrivateKey) payment {
-		return describe(must(transaction.NewGenesisWithdrawal(0, 20, source, transaction.Recipient{RecipientAddress: address(k), Amount: must(monetary.ParseGLB("1"))})))
+		return describe(must(transaction.NewGenesisWithdrawal(0, 20, source, transaction.Recipient{RecipientAddress: address(k), Amount: must(monetary.ParseGLB("0.1"))})))
 	}
 	send := func(from, to *identity.PrivateKey) payment {
-		dest := transaction.Recipient{RecipientAddress: address(to), Amount: must(monetary.ParseGLB("2"))}
+		dest := transaction.Recipient{RecipientAddress: address(to), Amount: must(monetary.ParseGLB("0.2"))}
 		return describe(must(transaction.NewTransfer(0, 20, from.PublicKey(), dest, must(monetary.ParseGLB("0.0001")))))
 	}
 	base, funds := settle(v, nil, []payment{credit(a), credit(b)}, nil, nil)
@@ -120,7 +120,7 @@ func TestRetryFundingCycle(t *testing.T) {
 		t.Fatal("funding cycle split across attempts")
 	}
 	for _, key := range []*identity.PrivateKey{a, b} {
-		if funds[address(key)].Cmp(must(monetary.ParseGLB("0.9999")).Units()) != 0 {
+		if funds[address(key)].Cmp(must(monetary.ParseGLB("0.0999")).Units()) != 0 {
 			t.Fatal("failed trial leaked credit or charged fees twice")
 		}
 	}
