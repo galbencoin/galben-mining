@@ -23,10 +23,11 @@ The candidate, target and signing key stay on the Go side. A worker cannot suppl
 
 ## Transaction selection
 
-The pool supplies transactions by fee, then by arrival order. Selection is a local policy and does not affect block validity.
+The pool supplies transactions by fee, then by arrival order. Within each sender, the oldest timestamps go first. Selection is a local policy and does not affect block validity.
 
 - Up to 1% of the maximum transactions per block is filled with genesis withdrawals first. Remaining slots go to transfers, then to more withdrawals.
 - Payments are evaluated together, so a credit in the block can fund another payment in it. Transfers that remain unfunded are removed and retried within a limited budget.
+- When a sender cannot fund all its transfers, the newest ones are discarded first. An older transfer without funds does not hold back the next ones.
 - Entries that share a replay history are placed in timestamp order.
 
 ## Requirements

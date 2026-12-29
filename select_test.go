@@ -5,9 +5,13 @@ import (
 	"galben.org/node/internal/block"
 	"galben.org/node/internal/genesis"
 	"galben.org/node/internal/identity"
+	"galben.org/node/internal/mempool"
 	"galben.org/node/internal/monetary"
 	"galben.org/node/internal/protocol"
+	"galben.org/node/internal/state"
 	"galben.org/node/internal/transaction"
+	"galben.org/node/internal/validation"
+	"slices"
 	"sort"
 	"testing"
 )
@@ -123,5 +127,104 @@ func TestRetryFundingCycle(t *testing.T) {
 		if funds[address(key)].Cmp(must(monetary.ParseGLB("0.0999")).Units()) != 0 {
 			t.Fatal("failed trial leaked credit or charged fees twice")
 		}
+	}
+}
+
+type selectionFixture struct {
+	v      *state.View
+	source state.ID
+	chain  block.ChainID
+}
+
+func newSelection(rules protocol.BlockRules) selectionFixture {
+	chain := block.ChainID{1}
+	g := must(genesis.CreateGenesisBlock(chain, 0, must(identity.GenerateKey())))
+	v := must(genesis.InitializeGenesisState(protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: chain, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}, Rules: rules}, must(g.MarshalBinary())))
+	ctx := g.Header.Context(chain)
+	return selectionFixture{v, must(ctx.Hash(g.Body[0])), chain}
+}
+
+func (f selectionFixture) credit(key *identity.PrivateKey, value string) *transaction.GenesisWithdrawal {
+	return must(transaction.NewGenesisWithdrawal(0, 20, f.source, transaction.Recipient{RecipientAddress: identity.DeriveAddress(key.PublicKey()), Amount: must(monetary.ParseGLB(value))}))
+}
+
+func (f selectionFixture) pay(key *identity.PrivateKey, ts uint64, value, fee string) *transaction.Transfer {
+	tx := must(transaction.NewTransfer(ts, 20, key.PublicKey(), transaction.Recipient{RecipientAddress: identity.Address{5}, Amount: must(monetary.ParseGLB(value))}, must(monetary.ParseGLB(fee))))
+	ctx := transaction.Context{ChainID: f.chain}
+	if err := ctx.Sign(tx, key); err != nil {
+		panic(err)
+	}
+	return tx
+}
+
+// choose admits the transactions in order and selects from the pool.
+func (f selectionFixture) choose(t *testing.T, slots int, txs ...transaction.Transaction) block.Body {
+	t.Helper()
+	pool := mempool.New(must(validation.New(validation.DefaultLimits())), f.v, 1<<20)
+	for _, tx := range txs {
+		if r := pool.Add(tx, 100); r.Status != validation.Valid && r.Status != validation.PendingFunding {
+			t.Fatal(r)
+		}
+	}
+	c, _, err := pool.Candidates(f.v.Tip())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return must(selectFrom(f.v, c.Next, nil, 100, slots))
+}
+
+func timestamps(body block.Body, key *identity.PrivateKey) []uint64 {
+	var out []uint64
+	for _, tx := range body {
+		if x, ok := tx.(*transaction.Transfer); ok && x.SenderPublicKey == key.PublicKey() {
+			out = append(out, x.Timestamp)
+		}
+	}
+	return out
+}
+
+func TestOldestPaymentFirst(t *testing.T) {
+	f := newSelection(protocol.BlockRules{})
+	a, b := must(identity.GenerateKey()), must(identity.GenerateKey())
+	check := func(name string, got []uint64, want ...uint64) {
+		t.Helper()
+		if !slices.Equal(got, want) {
+			t.Fatal(name, got, want)
+		}
+	}
+	// The withdrawal uses the reserved slot and leaves one for transfers.
+	for _, fee := range []string{"0.00000001", "0.00000002"} {
+		body := f.choose(t, 2, f.pay(a, 20, "0.01", fee), f.pay(a, 10, "0.01", "0.00000001"), f.credit(a, "0.5"))
+		check("single slot", timestamps(body, a), 10)
+	}
+	// Fees still decide how many payments each sender places.
+	body := f.choose(t, 5,
+		f.pay(a, 10, "0.01", "0.00000001"), f.pay(a, 20, "0.01", "0.00000005"), f.pay(a, 30, "0.01", "0.00000004"),
+		f.pay(b, 10, "0.01", "0.00000002"), f.pay(b, 20, "0.01", "0.00000003"),
+		f.credit(a, "0.5"), f.credit(b, "0.5"))
+	check("shared slots", timestamps(body, a), 10, 20)
+	check("shared slots", timestamps(body, b), 10)
+	// With funds for one payment and free slots the newest one must wait.
+	body = f.choose(t, 10, f.pay(a, 20, "0.1", "0.00000002"), f.pay(a, 10, "0.1", "0.00000001"), f.credit(a, "0.15"))
+	check("limited funds", timestamps(body, a), 10)
+	// An older payment without funds does not hold back the next one.
+	for _, slots := range []int{2, 10} {
+		body = f.choose(t, slots, f.pay(a, 20, "0.1", "0.00000002"), f.pay(a, 10, "0.4", "0.00000001"), f.credit(a, "0.15"))
+		check("unfunded predecessor", timestamps(body, a), 20)
+	}
+}
+
+func TestRetryOldestFirst(t *testing.T) {
+	f := newSelection(protocol.BlockRules{})
+	key, other := must(identity.GenerateKey()), must(identity.GenerateKey())
+	rejected := []payment{describe(f.pay(key, 30, "0.1", "0.00000003")), describe(f.pay(other, 5, "0.1", "0.00000001")), describe(f.pay(key, 10, "0.1", "0.00000001"))}
+	sortHistories(rejected)
+	if rejected[0].timestamp != 10 || rejected[1].timestamp != 5 || rejected[2].timestamp != 30 {
+		t.Fatal("wrong retry order")
+	}
+	base, funds := settle(f.v, nil, []payment{describe(f.credit(key, "0.15"))}, nil, nil)
+	got := retryRejected(f.v, base, rejected, funds, 2, 4)
+	if len(got) != 2 || got[1].timestamp != 10 {
+		t.Fatal("newer payment retried first")
 	}
 }

@@ -80,6 +80,7 @@ func selectFrom(v *state.View, next func(bool) (transaction.Transaction, error),
 	rules := block.RulesFor(v.Config())
 	remaining := rules.MaxBlockSize - block.MinOrdinaryBlockSize - len(stakes)*transaction.StakeDepositSize
 	var selected []payment
+	held := map[stream]bool{}
 	reserves := map[state.ID]*big.Int{}
 	fill := func(withdrawal bool, limit int) error {
 		for len(selected) < limit {
@@ -91,7 +92,17 @@ func selectFrom(v *state.View, next func(bool) (transaction.Transaction, error),
 				continue
 			}
 			size := block.TransactionSize(tx, rules)
-			if size > rules.MaxBlockSize || rules.MaxBlockSize < block.MaxBlockSize && size > remaining {
+			if size > rules.MaxBlockSize {
+				continue
+			}
+			p := describe(tx)
+			if held[p.stream] {
+				continue
+			}
+			if rules.MaxBlockSize < block.MaxBlockSize && size > remaining {
+				// A newer payment would invalidate this one if it has funds.
+				kept, _ := settle(v, nil, []payment{p}, nil, nil)
+				held[p.stream] = !withdrawal && len(kept) != 0
 				continue
 			}
 			if w, ok := tx.(*transaction.GenesisWithdrawal); ok {
@@ -108,7 +119,7 @@ func selectFrom(v *state.View, next func(bool) (transaction.Transaction, error),
 			}
 			// Keep space for rejected payments until the final retry pass.
 			remaining -= size
-			selected = append(selected, describe(tx))
+			selected = append(selected, p)
 		}
 		return nil
 	}
@@ -135,6 +146,7 @@ func selectFrom(v *state.View, next func(bool) (transaction.Transaction, error),
 	// Local selection policy only. Charge every candidate examined, including
 	// overlap between trials, independently of the consensus limits.
 	retryBudget := max(64, 2*(slots-len(selected)))
+	sortHistories(rejected)
 	selected = retryRejected(v, selected, rejected, funds, slots, retryBudget)
 	// Preserve the template order of transfers followed by withdrawals.
 	sort.SliceStable(selected, func(i, j int) bool { return !selected[i].withdrawal && selected[j].withdrawal })
@@ -147,7 +159,7 @@ func retryRejected(v *state.View, selected, rejected []payment, funds map[state.
 	for len(selected) < slots && len(rejected) > 0 && budget > 0 {
 		n := min(slots-len(selected), len(rejected), budget)
 		budget -= n
-		// settle clears and compacts its input. Keep both the original positions
+		// settle compacts its input. Keep both the original positions
 		// and the committed balances untouched until a group succeeds.
 		trial := slices.Clone(rejected[:n])
 		kept, changes := settle(v, nil, trial, nil, funds)
@@ -201,6 +213,10 @@ func settle(v *state.View, stakes block.Body, selected []payment, rejected *[]pa
 			d.Add(d, r.Amount.Units())
 		}
 	}
+	// A newer spend invalidates the older ones, so discard the newest first.
+	for _, indexes := range out {
+		sort.SliceStable(indexes, func(i, j int) bool { return selected[indexes[i]].timestamp < selected[indexes[j]].timestamp })
+	}
 	var deficits []state.Address
 	for a, n := range funds {
 		if n.Sign() < 0 {
@@ -208,18 +224,19 @@ func settle(v *state.View, stakes block.Body, selected []payment, rejected *[]pa
 		}
 	}
 	sort.Slice(deficits, func(i, j int) bool { return bytes.Compare(deficits[i][:], deficits[j][:]) < 0 })
+	var dropped []int
+	removed := make([]bool, len(selected))
 	for len(deficits) > 0 {
 		a := deficits[0]
 		deficits = deficits[1:]
 		n := funds[a]
 		for n.Sign() < 0 && len(out[a]) > 0 {
 			last := len(out[a]) - 1
-			p := &selected[out[a][last]]
+			i := out[a][last]
+			p := selected[i]
 			out[a] = out[a][:last]
-			if rejected != nil {
-				*rejected = append(*rejected, *p)
-			}
-			p.tx = nil
+			dropped = append(dropped, i)
+			removed[i] = true
 			n.Add(n, p.fee.Units())
 			for _, r := range p.recipients {
 				n.Add(n, r.Amount.Units())
@@ -231,13 +248,58 @@ func settle(v *state.View, stakes block.Body, selected []payment, rejected *[]pa
 			}
 		}
 	}
+	// An unfunded spend must not take newer ones with it. Restore, from oldest
+	// to newest for each sender, those that the final balances still cover.
+	for _, i := range slices.Backward(dropped) {
+		p := selected[i]
+		cost := p.fee.Units()
+		for _, r := range p.recipients {
+			cost.Add(cost, r.Amount.Units())
+		}
+		if n := funds[p.address]; n.Cmp(cost) >= 0 {
+			removed[i] = false
+			n.Sub(n, cost)
+			for _, r := range p.recipients {
+				d := funds[r.RecipientAddress]
+				d.Add(d, r.Amount.Units())
+			}
+		}
+	}
+	if rejected != nil {
+		for _, i := range dropped {
+			if removed[i] {
+				*rejected = append(*rejected, selected[i])
+			}
+		}
+	}
 	kept := selected[:0]
-	for _, p := range selected {
-		if p.tx != nil {
+	for i, p := range selected {
+		if !removed[i] {
 			kept = append(kept, p)
 		}
 	}
 	return kept, funds
+}
+
+// sortHistories orders by timestamp the positions sharing a replay history.
+func sortHistories(payments []payment) {
+	positions := map[stream][]int{}
+	for i, p := range payments {
+		positions[p.stream] = append(positions[p.stream], i)
+	}
+	for _, indexes := range positions {
+		if len(indexes) < 2 {
+			continue
+		}
+		group := make([]payment, len(indexes))
+		for i, j := range indexes {
+			group[i] = payments[j]
+		}
+		sort.SliceStable(group, func(i, j int) bool { return group[i].timestamp < group[j].timestamp })
+		for i, j := range indexes {
+			payments[j] = group[i]
+		}
+	}
 }
 
 func ordered(stakes block.Body, selected []payment) block.Body {
