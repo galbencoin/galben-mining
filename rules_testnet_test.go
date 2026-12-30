@@ -1,5 +1,7 @@
 //go:build testnet
 
+// Transaction selection under reduced block limits.
+
 package mining
 
 import (

@@ -31,10 +31,86 @@ The pool supplies transactions by fee, then by arrival order. A payment waits fo
 - Discarded transfers release their slots and bytes for the remaining candidates, within a limited amount of work.
 - Entries that share a replay history are placed in timestamp order.
 
+## Flow
+
+```text
+view + pool + deposits -> Build -> Job
+Job.Challenge() -> worker searches a nonce -> Nonce
+Nonce -> Job.Seal or Job.Complete -> check work -> sign -> encoded block
+encoded block -> validation and activation in the ledger
+```
+
+The worker is an external process. `galben-daemon` starts `galben-miner` and sends it the challenge and the target through the protocol described in `MINER-PROTOCOL.md`. This module does not know about processes or devices.
+
+## Ports and adapters
+
+| Port | Direction | Adapters |
+| --- | --- | --- |
+| `block.Signer` | Outbound | `*identity.PrivateKey`. The node can also pass an external signer. |
+| `Challenge` and `Nonce` | Values exchanged with a worker | `galben-node` exposes them, and `galben-daemon` connects them to `galben-miner` |
+
+| Module | Relation |
+| --- | --- |
+| `galben-mempool` | Source of transactions, read through `Candidates` |
+| `galben-state` | Parent view, balances, ancestors and the trial transition |
+| `galben-poas-asr`, `galben-poas-pos`, `galben-monetary` | Activity proof, required stake and subsidy |
+| `galben-ledger` | Calls `Build`, `Refresh` and `Seal`, and submits the result |
+
+## Example
+
+```go
+package mining_test
+
+import (
+	"time"
+
+	"galben.org/node/internal/block"
+	"galben.org/node/internal/identity"
+	"galben.org/node/internal/mempool"
+	"galben.org/node/internal/mining"
+	"galben.org/node/internal/state"
+	"galben.org/node/internal/validation"
+)
+
+// mine builds one job and tries consecutive nonces on the CPU.
+func mine(view *state.View, pool *mempool.Pool, v *validation.Validator, key *identity.PrivateKey) ([]byte, error) {
+	now := func() uint64 { return uint64(time.Now().Unix()) }
+	pay := identity.DeriveAddress(key.PublicKey())
+	job, err := mining.Build(view, pool, key.PublicKey(), pay, nil, now())
+	if err != nil {
+		return nil, err
+	}
+	var nonce mining.Nonce
+	for !job.Expired(view, now()) {
+		if raw, err := job.Complete(nonce, view, v, key, now()); err == nil {
+			return raw, nil
+		}
+		for i := block.NonceSize - 1; i >= 0; i-- {
+			nonce[i]++
+			if nonce[i] != 0 {
+				break
+			}
+		}
+	}
+	return nil, mining.ErrClock
+}
+```
+
+This is only practical with a testnet difficulty. It passes no deposits, so it works below the stake activation height.
+
 ## Requirements
 
 - Go 1.27.4 or later, as specified in `go.mod`.
 - The Galben module versions pinned in `go.mod`, from the module cache or a configured proxy. To work on several modules together, add their sibling checkouts to a local Go workspace.
+
+## Build
+
+This is a library, so `go build` only checks that it compiles. Build it once for each profile:
+
+```sh
+go build ./...
+go build -tags=testnet ./...
+```
 
 ## Testing
 

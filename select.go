@@ -18,11 +18,14 @@ import (
 // Newer payments that a rejected one can replace.
 const maxReplaced = 16
 
+// stream identifies a replay history: an address as sender or as recipient of
+// withdrawals. Its transactions must be included in timestamp order.
 type stream struct {
 	address    state.Address
 	withdrawal bool
 }
 
+// payment contains the data of a candidate used by the selection.
 type payment struct {
 	tx transaction.Transaction
 	stream
@@ -32,6 +35,7 @@ type payment struct {
 	recipients []transaction.Recipient
 }
 
+// cost returns the total debit of the payment, including the fee.
 func (p *payment) cost() *big.Int {
 	n := p.fee.Units()
 	for _, r := range p.recipients {
@@ -40,6 +44,7 @@ func (p *payment) cost() *big.Int {
 	return n
 }
 
+// totalSize adds up the encoded sizes.
 func totalSize(payments []payment) int {
 	n := 0
 	for _, p := range payments {
@@ -48,6 +53,7 @@ func totalSize(payments []payment) int {
 	return n
 }
 
+// describe extracts the selection data from a transaction.
 func describe(tx transaction.Transaction) payment {
 	var p payment
 	p.tx = tx
@@ -70,6 +76,8 @@ func describe(tx transaction.Transaction) payment {
 	return p
 }
 
+// selectFrom fills the block with the candidates supplied by next. The result
+// starts with the stakes and contains at most slots additional transactions.
 func selectFrom(v *state.View, next func(bool) (transaction.Transaction, error), stakes block.Body, ts uint64, slots int) (block.Body, error) {
 	const maxPasses = 16
 	rules := block.RulesFor(v.Config())
@@ -78,6 +86,8 @@ func selectFrom(v *state.View, next func(bool) (transaction.Transaction, error),
 	var selected, skipped []payment
 	held := map[stream]bool{}
 	reserves := map[state.ID]*big.Int{}
+	// offer selects a payment if there is space, or keeps it for the next
+	// pass.
 	offer := func(p payment) {
 		if len(selected) == slots || held[p.stream] || p.size > remaining {
 			// A newer payment would invalidate this one if it has funds.
@@ -88,6 +98,7 @@ func selectFrom(v *state.View, next func(bool) (transaction.Transaction, error),
 		remaining -= p.size
 		selected = append(selected, p)
 	}
+	// fill consumes candidates of one type until it reaches the limit.
 	fill := func(withdrawal bool, limit int) error {
 		smallest := transaction.TransferSize
 		if withdrawal {
@@ -107,6 +118,8 @@ func selectFrom(v *state.View, next func(bool) (transaction.Transaction, error),
 			}
 			p := describe(tx)
 			p.size = size
+			// Several withdrawals can use the same issuance, so track what is
+			// left.
 			if w, ok := tx.(*transaction.GenesisWithdrawal); ok {
 				left := reserves[w.GenesisTransactionHash]
 				if left == nil {
@@ -123,6 +136,8 @@ func selectFrom(v *state.View, next func(bool) (transaction.Transaction, error),
 		}
 		return nil
 	}
+	// Withdrawals pay no fee, so a small share of the block is reserved for
+	// them.
 	reserved := min(slots, rules.MaxTransactionsPerBlock*config.GenesisWithdrawalReservedPercent/100)
 	if err := fill(true, reserved); err != nil {
 		return nil, err
@@ -164,6 +179,9 @@ func selectFrom(v *state.View, next func(bool) (transaction.Transaction, error),
 	return ordered(stakes, selected), nil
 }
 
+// retryRejected offers the rejected payments again, in groups, using the
+// space and funds that are left. The budget limits the number of candidates
+// examined.
 func retryRejected(v *state.View, selected, rejected []payment, funds map[state.Address]*big.Int, slots, space, budget int) []payment {
 	// Only transfers can be rejected by settlement. Stakes and reserved
 	// withdrawals are already reflected in funds and never run a second time.
@@ -208,6 +226,7 @@ func retryRejected(v *state.View, selected, rejected []payment, funds map[state.
 // separate passes would otherwise invalidate it. The final settlement drops the
 // payments that depended on a replaced one.
 func preferOldest(v *state.View, stakes block.Body, selected, rejected []payment, funds map[state.Address]*big.Int, space int) []payment {
+	// Index the selected payments of each history by timestamp.
 	chosen := map[transaction.Transaction]bool{}
 	histories := map[stream][]int{}
 	for i, p := range selected {
@@ -226,6 +245,7 @@ func preferOldest(v *state.View, stakes block.Body, selected, rejected []payment
 		if chosen[old.tx] || position == len(indexes) {
 			continue
 		}
+		// Remove payments from the newest one until the older payment fits.
 		first, size := len(indexes), space-old.size
 		left := new(big.Int).Sub(funds[old.address], old.cost())
 		for first > max(position, len(indexes)-maxReplaced) && (first == len(indexes) || size < 0 || left.Sign() < 0) {
@@ -258,6 +278,8 @@ func preferOldest(v *state.View, stakes block.Body, selected, rejected []payment
 	return kept
 }
 
+// settle keeps the payments that the resulting balances can fund, and returns
+// them with those balances. It reuses the array of selected.
 func settle(v *state.View, stakes block.Body, selected []payment, rejected *[]payment, base map[state.Address]*big.Int) ([]payment, map[state.Address]*big.Int) {
 	// Net credits before discarding unfunded spends. Removing a spend can
 	// invalidate downstream recipients, including members of a payment cycle.
@@ -305,6 +327,8 @@ func settle(v *state.View, stakes block.Body, selected []payment, rejected *[]pa
 	sort.Slice(deficits, func(i, j int) bool { return bytes.Compare(deficits[i][:], deficits[j][:]) < 0 })
 	var dropped []int
 	removed := make([]bool, len(selected))
+	// Dropping a payment also removes the credit of its recipients, which can
+	// leave them without funds in turn.
 	for len(deficits) > 0 {
 		a := deficits[0]
 		deficits = deficits[1:]
@@ -378,6 +402,7 @@ func sortHistories(payments []payment) {
 	}
 }
 
+// ordered builds the final list, with the stakes first.
 func ordered(stakes block.Body, selected []payment) block.Body {
 	sortHistories(selected)
 	result := make(block.Body, len(stakes), len(stakes)+len(selected))

@@ -21,8 +21,14 @@ import (
 // ErrClock reports a clock that moved back behind the job.
 var ErrClock = errors.New("clock is earlier than the mining job")
 
+// Challenge is the serialized header without its last field, the nonce.
 type Challenge [block.HeaderSize - block.NonceSize]byte
+
+// Nonce is the value that a worker searches for.
 type Nonce [block.NonceSize]byte
+
+// Job is a block template. It does not change after Ready. Seal writes the
+// nonce and the signature to a copy.
 type Job struct {
 	candidate block.Block
 	prefix    Challenge
@@ -31,6 +37,7 @@ type Job struct {
 	ready     uint64
 }
 
+// Challenge returns the header bytes that a worker hashes before each nonce.
 func (j *Job) Challenge() Challenge { return j.prefix }
 
 // Ready starts the refresh interval when construction ends instead of when it
@@ -54,12 +61,16 @@ func (j *Job) Refresh(parent *state.View, pool *mempool.Pool, now uint64, interv
 	return now >= j.ready && now-j.ready >= uint64(interval/time.Second) && rev != j.revision
 }
 
+// Build creates a block template on top of parent, dated now. It selects the
+// transactions, calculates the rewards and the target, and runs the
+// transition to confirm that the block will be valid.
 func Build(parent *state.View, pool *mempool.Pool, pk identity.PublicKey, pay identity.Address, deposits []*transaction.StakeDeposit, now uint64) (*Job, error) {
 	if parent == nil {
 		return nil, block.ErrFormat
 	}
 	cfg := parent.Config()
 	rules := block.RulesFor(cfg)
+	// Check the count before verifying any signature.
 	if len(deposits) > rules.MaxTransactionsPerBlock-block.RewardPaymentCount || len(deposits) > (rules.MaxBlockSize-block.MinOrdinaryBlockSize)/transaction.StakeDepositSize {
 		return nil, block.ErrFormat
 	}
@@ -79,6 +90,7 @@ func Build(parent *state.View, pool *mempool.Pool, pk identity.PublicKey, pay id
 	if err != nil {
 		return nil, err
 	}
+	// The activity proof depends only on the producer and the ancestors.
 	proof, err := asr.WindowSize(rules.ASRWindow).Generate(cfg.ChainID, pk, height, parent.Tip(), ancestors)
 	if err != nil {
 		return nil, err
@@ -91,6 +103,7 @@ func Build(parent *state.View, pool *mempool.Pool, pk identity.PublicKey, pay id
 		if d == nil {
 			return nil, block.ErrFormat
 		}
+		// Copy each deposit so that the caller cannot modify the template.
 		stake := *d
 		if err = ctx.Verify(&stake, stake.SenderPublicKey); err != nil {
 			return nil, err
@@ -108,6 +121,7 @@ func Build(parent *state.View, pool *mempool.Pool, pk identity.PublicKey, pay id
 	if err = checkStake(parent, height, rules, extra); err != nil {
 		return nil, err
 	}
+	// The remaining slots are filled from the mempool.
 	entries, rev, err := pool.Candidates(parent.Tip())
 	if err != nil {
 		return nil, err
@@ -136,8 +150,11 @@ func Build(parent *state.View, pool *mempool.Pool, pk identity.PublicKey, pay id
 	if err != nil {
 		return nil, err
 	}
+	// The subsidy and the fee payment always take the first two positions.
 	body := append(block.Body{subsidy, fee}, extra...)
 	h.TransactionCount = uint32(len(body))
+	// The target depends on the fees, so it is calculated after the
+	// selection.
 	h.PowTarget, err = cfg.Consensus.Target(height, fees)
 	if err != nil {
 		return nil, err
@@ -158,6 +175,7 @@ func Build(parent *state.View, pool *mempool.Pool, pk identity.PublicKey, pay id
 	if err = t.CheckRewards(); err != nil {
 		return nil, err
 	}
+	// The nonce is the last field, so the prefix is everything before it.
 	raw, err := h.MarshalBinary()
 	if err != nil {
 		return nil, err
@@ -208,6 +226,8 @@ func (j *Job) Complete(nonce Nonce, parent *state.View, v *validation.Validator,
 
 // Seal signs the candidate. The caller must validate the returned frame.
 func (j *Job) Seal(nonce Nonce, parent *state.View, signer block.Signer, now uint64) ([]byte, error) {
+	// Struct assignment copies the header, which leaves the template
+	// unchanged.
 	b := j.candidate
 	if parent == nil || parent.Config() != j.network || parent.Tip() != b.Header.PreviousBlockHash {
 		return nil, state.ErrParent
@@ -223,6 +243,7 @@ func (j *Job) Seal(nonce Nonce, parent *state.View, signer block.Signer, now uin
 	if err != nil {
 		return nil, err
 	}
+	// Check the work before using the signing key.
 	fees, err := transaction.TotalFees(b.Body)
 	if err != nil {
 		return nil, err

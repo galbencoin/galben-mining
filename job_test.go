@@ -1,3 +1,5 @@
+// Life cycle of a mining job and validity of its blocks.
+
 package mining
 
 import (

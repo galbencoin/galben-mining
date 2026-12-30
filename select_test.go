@@ -1,3 +1,5 @@
+// Selection order, funding between payments and replacement of newer ones.
+
 package mining
 
 import (
