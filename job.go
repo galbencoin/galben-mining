@@ -3,6 +3,7 @@ package mining
 
 import (
 	"errors"
+	"math/big"
 	"time"
 
 	"galben.org/node/internal/block"
@@ -10,11 +11,15 @@ import (
 	"galben.org/node/internal/mempool"
 	"galben.org/node/internal/monetary"
 	"galben.org/node/internal/poas/asr"
+	"galben.org/node/internal/poas/pos"
 	"galben.org/node/internal/protocol"
 	"galben.org/node/internal/state"
 	"galben.org/node/internal/transaction"
 	"galben.org/node/internal/validation"
 )
+
+// ErrClock reports a clock that moved back behind the job.
+var ErrClock = errors.New("clock is earlier than the mining job")
 
 type Challenge [block.HeaderSize - block.NonceSize]byte
 type Nonce [block.NonceSize]byte
@@ -23,16 +28,22 @@ type Job struct {
 	prefix    Challenge
 	revision  uint64
 	network   protocol.NetworkConfig
+	ready     uint64
 }
 
 func (j *Job) Challenge() Challenge { return j.prefix }
+
+// Ready starts the refresh interval when construction ends instead of when it
+// begins. Call it at most once, before sharing the job.
+func (j *Job) Ready(now uint64) { j.ready = now }
 func (j *Job) Refresh(parent *state.View, pool *mempool.Pool, now uint64, interval time.Duration) bool {
 	h := j.candidate.Header
-	if parent.Tip() != h.PreviousBlockHash || now >= h.ActivationTimestamp {
+	// Seal rejects every solution while the clock is behind the timestamp.
+	if parent.Tip() != h.PreviousBlockHash || now < h.Timestamp || now >= h.ActivationTimestamp {
 		return true
 	}
 	_, _, _, rev := pool.Stats()
-	return now >= h.Timestamp && now-h.Timestamp >= uint64(interval/time.Second) && rev != j.revision
+	return now >= j.ready && now-j.ready >= uint64(interval/time.Second) && rev != j.revision
 }
 
 func Build(parent *state.View, pool *mempool.Pool, pk identity.PublicKey, pay identity.Address, deposits []*transaction.StakeDeposit, now uint64) (*Job, error) {
@@ -86,6 +97,9 @@ func Build(parent *state.View, pool *mempool.Pool, pk identity.PublicKey, pay id
 		seen[id] = true
 		extra = append(extra, &stake)
 	}
+	if err = checkStake(parent, height, rules, extra); err != nil {
+		return nil, err
+	}
 	entries, rev, err := pool.Candidates(parent.Tip())
 	if err != nil {
 		return nil, err
@@ -125,9 +139,7 @@ func Build(parent *state.View, pool *mempool.Pool, pk identity.PublicKey, pay id
 		return nil, err
 	}
 	b := block.Block{Body: body, Header: h}
-	if err = b.CheckBodyWithRules(rules); err != nil {
-		return nil, err
-	}
+	// Prepare also validates the body under the same rules.
 	t, err := parent.Prepare(&b)
 	if err != nil {
 		return nil, err
@@ -142,7 +154,32 @@ func Build(parent *state.View, pool *mempool.Pool, pk identity.PublicKey, pay id
 	if err != nil {
 		return nil, err
 	}
-	return &Job{b, Challenge(raw[:len(Challenge{})]), rev, cfg}, nil
+	return &Job{b, Challenge(raw[:len(Challenge{})]), rev, cfg, now}, nil
+}
+
+// checkStake rejects missing or unfunded deposits before selecting payments.
+// Prepare and CheckStake remain the final checks.
+func checkStake(parent *state.View, height uint64, rules block.Rules, deposits block.Body) error {
+	required, err := pos.RequiredStakeFrom(height, rules.StakeActivationHeight)
+	if err != nil {
+		return err
+	}
+	var staker state.Address
+	total, cost := new(big.Int), new(big.Int)
+	for i, tx := range deposits {
+		d := tx.(*transaction.StakeDeposit)
+		a := identity.DeriveAddress(d.SenderPublicKey)
+		if i > 0 && a != staker {
+			return block.ErrFormat
+		}
+		staker = a
+		total.Add(total, d.Amount.Units())
+		cost.Add(cost, monetary.Sum(d.Amount, d.Fee))
+	}
+	if total.Cmp(required.Units()) < 0 || cost.Cmp(parent.NextFunds(staker)) > 0 {
+		return state.ErrStake
+	}
+	return nil
 }
 
 // Complete never accepts a block, target or digest supplied by the worker.
@@ -171,7 +208,7 @@ func (j *Job) Seal(nonce Nonce, parent *state.View, signer block.Signer, now uin
 		return nil, identity.ErrSignature
 	}
 	if now < b.Header.Timestamp {
-		return nil, protocol.ErrBeforeParent
+		return nil, ErrClock
 	}
 	b.Header.Nonce = nonce
 	hash, err := b.Header.Hash()

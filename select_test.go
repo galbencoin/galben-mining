@@ -94,10 +94,10 @@ func TestLastSlotAfterLateCredit(t *testing.T) {
 	}
 	base, funds := settle(v, nil, []payment{describe(w), describe(credit), describe(other)}, nil, nil)
 	before := funds[rejected[1].address].String()
-	if got := retryRejected(v, base, rejected, funds, 4, 1); len(got) != 3 || funds[rejected[1].address].String() != before || rejected[0].tx == nil {
+	if got := retryRejected(v, base, rejected, funds, 4, 0, 1); len(got) != 3 || funds[rejected[1].address].String() != before || rejected[0].tx == nil {
 		t.Fatal("exhausted trial changed committed state")
 	}
-	if got := retryRejected(v, base, rejected, funds, 4, 2); len(got) != 4 || got[3].tx != rejected[1].tx {
+	if got := retryRejected(v, base, rejected, funds, 4, 0, 2); len(got) != 4 || got[3].tx != rejected[1].tx {
 		t.Fatal("second candidate was within budget")
 	}
 }
@@ -119,7 +119,7 @@ func TestRetryFundingCycle(t *testing.T) {
 	}
 	base, funds := settle(v, nil, []payment{credit(a), credit(b)}, nil, nil)
 	rejected := []payment{send(must(identity.GenerateKey()), a), send(a, b), send(b, a)}
-	got := retryRejected(v, base, rejected, funds, 4, 4)
+	got := retryRejected(v, base, rejected, funds, 4, 0, 4)
 	if len(got) != 4 || got[2].tx != rejected[1].tx || got[3].tx != rejected[2].tx {
 		t.Fatal("funding cycle split across attempts")
 	}
@@ -128,6 +128,27 @@ func TestRetryFundingCycle(t *testing.T) {
 			t.Fatal("failed trial leaked credit or charged fees twice")
 		}
 	}
+}
+
+func selectSlots(v *state.View, entries []transaction.Transaction, stakes block.Body, ts uint64, slots int) block.Body {
+	var transferIndex, withdrawalIndex int
+	next := func(withdrawal bool) (transaction.Transaction, error) {
+		i := &transferIndex
+		if withdrawal {
+			i = &withdrawalIndex
+		}
+		for *i < len(entries) {
+			tx := entries[*i]
+			(*i)++
+			_, ok := tx.(*transaction.GenesisWithdrawal)
+			if ok == withdrawal {
+				return tx, nil
+			}
+		}
+		return nil, nil
+	}
+	body, _ := selectFrom(v, next, stakes, ts, slots)
+	return body
 }
 
 type selectionFixture struct {
@@ -139,7 +160,7 @@ type selectionFixture struct {
 func newSelection(rules protocol.BlockRules) selectionFixture {
 	chain := block.ChainID{1}
 	g := must(genesis.CreateGenesisBlock(chain, 0, must(identity.GenerateKey())))
-	v := must(genesis.InitializeGenesisState(protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: chain, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}, Rules: rules}, must(g.MarshalBinary())))
+	v := must(genesis.InitializeGenesisState(protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: chain, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 2, DifficultyGrowthInterval: 105120}, Rules: rules}, must(g.MarshalBinary())))
 	ctx := g.Header.Context(chain)
 	return selectionFixture{v, must(ctx.Hash(g.Body[0])), chain}
 }
@@ -149,7 +170,11 @@ func (f selectionFixture) credit(key *identity.PrivateKey, value string) *transa
 }
 
 func (f selectionFixture) pay(key *identity.PrivateKey, ts uint64, value, fee string) *transaction.Transfer {
-	tx := must(transaction.NewTransfer(ts, 20, key.PublicKey(), transaction.Recipient{RecipientAddress: identity.Address{5}, Amount: must(monetary.ParseGLB(value))}, must(monetary.ParseGLB(fee))))
+	return f.send(key, identity.Address{5}, ts, value, fee)
+}
+
+func (f selectionFixture) send(key *identity.PrivateKey, to identity.Address, ts uint64, value, fee string) *transaction.Transfer {
+	tx := must(transaction.NewTransfer(ts, 20, key.PublicKey(), transaction.Recipient{RecipientAddress: to, Amount: must(monetary.ParseGLB(value))}, must(monetary.ParseGLB(fee))))
 	ctx := transaction.Context{ChainID: f.chain}
 	if err := ctx.Sign(tx, key); err != nil {
 		panic(err)
@@ -197,13 +222,13 @@ func TestOldestPaymentFirst(t *testing.T) {
 		body := f.choose(t, 2, f.pay(a, 20, "0.01", fee), f.pay(a, 10, "0.01", "0.00000001"), f.credit(a, "0.5"))
 		check("single slot", timestamps(body, a), 10)
 	}
-	// Fees still decide how many payments each sender places.
+	// A payment waits for the older ones of its sender, whatever its fee.
 	body := f.choose(t, 5,
 		f.pay(a, 10, "0.01", "0.00000001"), f.pay(a, 20, "0.01", "0.00000005"), f.pay(a, 30, "0.01", "0.00000004"),
 		f.pay(b, 10, "0.01", "0.00000002"), f.pay(b, 20, "0.01", "0.00000003"),
 		f.credit(a, "0.5"), f.credit(b, "0.5"))
-	check("shared slots", timestamps(body, a), 10, 20)
-	check("shared slots", timestamps(body, b), 10)
+	check("shared slots", timestamps(body, a), 10)
+	check("shared slots", timestamps(body, b), 10, 20)
 	// With funds for one payment and free slots the newest one must wait.
 	body = f.choose(t, 10, f.pay(a, 20, "0.1", "0.00000002"), f.pay(a, 10, "0.1", "0.00000001"), f.credit(a, "0.15"))
 	check("limited funds", timestamps(body, a), 10)
@@ -223,8 +248,56 @@ func TestRetryOldestFirst(t *testing.T) {
 		t.Fatal("wrong retry order")
 	}
 	base, funds := settle(f.v, nil, []payment{describe(f.credit(key, "0.15"))}, nil, nil)
-	got := retryRejected(f.v, base, rejected, funds, 2, 4)
+	got := retryRejected(f.v, base, rejected, funds, 2, 0, 4)
 	if len(got) != 2 || got[1].timestamp != 10 {
 		t.Fatal("newer payment retried first")
+	}
+}
+
+// A credit that arrives after the first passes must reach the oldest payment,
+// whatever the number of slots.
+func TestOldestPaymentAcrossPasses(t *testing.T) {
+	f := newSelection(protocol.BlockRules{})
+	for slots := 3; slots <= 8; slots++ {
+		a, funder := must(identity.GenerateKey()), must(identity.GenerateKey())
+		credit := f.send(funder, identity.DeriveAddress(a.PublicKey()), 10, "0.15", "0.00000001")
+		body := f.choose(t, slots,
+			f.pay(a, 10, "0.1", "0.00000003"), f.pay(a, 20, "0.1", "0.00000003"), f.pay(a, 30, "0.1", "0.00000003"),
+			credit, f.credit(funder, "0.5"))
+		if got := timestamps(body, a); !slices.Equal(got, []uint64{10}) || len(timestamps(body, funder)) != 1 {
+			t.Fatal(slots, got)
+		}
+	}
+}
+
+// The funder also has an older payment without funds. Restoring its credit must
+// not favor the newer payment of the recipient in any address order.
+func TestOldestPaymentAfterRestoredCredit(t *testing.T) {
+	f := newSelection(protocol.BlockRules{})
+	for i := range 8 {
+		a, funder := must(identity.GenerateKey()), must(identity.GenerateKey())
+		body := f.choose(t, 10,
+			f.pay(a, 10, "0.1", "0.00000001"), f.pay(a, 20, "0.1", "0.00000001"),
+			f.pay(funder, 10, "0.4", "0.00000001"), f.send(funder, identity.DeriveAddress(a.PublicKey()), 20, "0.12", "0.00000001"),
+			f.credit(funder, "0.15"))
+		if got := timestamps(body, a); !slices.Equal(got, []uint64{10}) || !slices.Equal(timestamps(body, funder), []uint64{20}) {
+			t.Fatal(i, got)
+		}
+	}
+}
+
+// Dropping the replaced payment also drops the one that it funded.
+func TestReplacedCredit(t *testing.T) {
+	f := newSelection(protocol.BlockRules{})
+	a, b := must(identity.GenerateKey()), must(identity.GenerateKey())
+	older := describe(f.pay(a, 10, "0.1", "0.00000001"))
+	newer := describe(f.send(a, identity.DeriveAddress(b.PublicKey()), 20, "0.1", "0.00000001"))
+	base, funds := settle(f.v, nil, []payment{describe(f.credit(a, "0.15")), newer, describe(f.pay(b, 10, "0.05", "0.00000001"))}, nil, nil)
+	if len(base) != 3 {
+		t.Fatal("unfunded fixture")
+	}
+	got := preferOldest(f.v, nil, base, []payment{older}, funds, 0)
+	if len(got) != 2 || got[1].tx != older.tx {
+		t.Fatal("older payment not restored", len(got))
 	}
 }
