@@ -36,10 +36,18 @@ func (j *Job) Challenge() Challenge { return j.prefix }
 // Ready starts the refresh interval when construction ends instead of when it
 // begins. Call it at most once, before sharing the job.
 func (j *Job) Ready(now uint64) { j.ready = now }
-func (j *Job) Refresh(parent *state.View, pool *mempool.Pool, now uint64, interval time.Duration) bool {
+
+// Expired reports whether the job can no longer produce an acceptable block.
+func (j *Job) Expired(parent *state.View, now uint64) bool {
 	h := j.candidate.Header
 	// Seal rejects every solution while the clock is behind the timestamp.
-	if parent.Tip() != h.PreviousBlockHash || now < h.Timestamp || now >= h.ActivationTimestamp {
+	return parent.Tip() != h.PreviousBlockHash || now < h.Timestamp || now >= h.ActivationTimestamp
+}
+
+// Refresh reports whether the job must be replaced. A pool change renews the
+// template, but a solution already found stays valid until the job expires.
+func (j *Job) Refresh(parent *state.View, pool *mempool.Pool, now uint64, interval time.Duration) bool {
+	if j.Expired(parent, now) {
 		return true
 	}
 	_, _, _, rev := pool.Stats()

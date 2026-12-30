@@ -176,6 +176,9 @@ func TestJobRefresh(t *testing.T) {
 	f.add(t, f.credit(f.key, "0.1"))
 	check("changed pool", f.now+interval-1, false)
 	check("changed pool", f.now+interval, true)
+	if j.Expired(f.v, f.now) || j.Expired(f.v, f.now+interval) || j.Expired(f.v, activation-1) || !j.Expired(f.v, f.now-1) || !j.Expired(f.v, activation) {
+		t.Fatal("expiration does not depend only on the clock and the parent")
+	}
 	// Construction took longer than the interval and the pool changed meanwhile.
 	ready := f.now + interval + 1
 	j.Ready(ready)
@@ -185,6 +188,9 @@ func TestJobRefresh(t *testing.T) {
 	check("elapsed interval", ready+interval, true)
 	f.mine(t)
 	check("other parent", ready, true)
+	if !j.Expired(f.v, ready) {
+		t.Fatal("job outlived its parent")
+	}
 }
 
 func (f *jobFixture) deposit(key *identity.PrivateKey, value string) *transaction.StakeDeposit {

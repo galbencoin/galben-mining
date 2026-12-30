@@ -14,7 +14,7 @@ This repository is an internal Go module of the Galben node (`galben.org/node/in
 
 1. `Build` creates a complete candidate for the next height from the parent view, the mempool, the producer public key, a payout address and any signed stake deposits. It pays both the subsidy and the fees to the payout address.
 2. `Job.Challenge` returns the 2,925 header bytes that precede the nonce. This is the only data a worker needs.
-3. `Job.Refresh` reports whether the job must be replaced. That happens when the tip changes, the activation time is reached, the clock moves back before the job timestamp, or the mempool has changed and the refresh interval has elapsed. The interval starts when `Build` receives the time, or when the caller reports the end of construction with `Job.Ready`.
+3. `Job.Refresh` reports whether the job must be replaced. That happens when the tip changes, the activation time is reached, the clock moves back before the job timestamp, or the mempool has changed and the refresh interval has elapsed. The interval starts when `Build` receives the time, or when the caller reports the end of construction with `Job.Ready`. `Job.Expired` checks only the tip and the clock. A mempool change does not invalidate a solution already found.
 4. `Job.Complete` receives only the 16-byte nonce. It checks the proof of work, signs the block and validates the result. `Job.Seal` does the same without the final validation, which the caller must then perform.
 
 The candidate, target and signing key stay on the Go side. A worker cannot supply a block, target or digest.
