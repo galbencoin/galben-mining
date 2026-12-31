@@ -40,7 +40,7 @@ func (f *jobFixture) build(deposits ...*transaction.StakeDeposit) (*Job, error) 
 
 func (f *jobFixture) add(t *testing.T, tx transaction.Transaction) {
 	t.Helper()
-	if r := f.pool.Add(tx, f.now); r.Status != validation.Valid && r.Status != validation.PendingFunding {
+	if r := f.pool.AddWithLock(tx, f.now, nil); r.Status != validation.Valid && r.Status != validation.PendingFunding {
 		t.Fatal(r)
 	}
 }
@@ -66,7 +66,7 @@ func (f *jobFixture) mine(t *testing.T, deposits ...*transaction.StakeDeposit) b
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := must(j.Complete(solve(j.Challenge(), true), f.v, f.validator, f.key, f.now))
+	raw := must(j.Seal(solve(j.Challenge(), true), f.v, f.key, f.now))
 	f.now = j.candidate.Header.ActivationTimestamp
 	r := f.validator.ValidateBytes(f.v, raw, f.now)
 	if r.Status != validation.Valid {
@@ -109,7 +109,7 @@ func TestJobCompletion(t *testing.T) {
 		now    uint64
 		status validation.Status
 	}{{f.now, validation.PendingActivation}, {activation - 1, validation.PendingActivation}, {activation, validation.Valid}} {
-		raw, err := j.Complete(nonce, f.v, f.validator, f.key, x.now)
+		raw, err := j.Seal(nonce, f.v, f.key, x.now)
 		if err != nil {
 			t.Fatal(x.now, err)
 		}
@@ -138,9 +138,6 @@ func TestJobCompletion(t *testing.T) {
 		{"insufficient work", solve(challenge, false), f.v, f.key, f.now, nil},
 	} {
 		if raw, err := j.Seal(x.nonce, x.parent, x.signer, x.now); raw != nil || err == nil || x.want != nil && !errors.Is(err, x.want) {
-			t.Fatal(x.name, err)
-		}
-		if raw, err := j.Complete(x.nonce, x.parent, f.validator, x.signer, x.now); raw != nil || err == nil || x.want != nil && !errors.Is(err, x.want) {
 			t.Fatal(x.name, err)
 		}
 	}
@@ -244,8 +241,9 @@ func TestBuildDeposits(t *testing.T) {
 	if len(j.candidate.Body) != block.RewardPaymentCount+2 || *j.candidate.Body[2].(*transaction.StakeDeposit) != want {
 		t.Fatal("candidate shares a deposit or spends it twice")
 	}
-	if _, err := j.Complete(solve(j.Challenge(), true), f.v, f.validator, f.key, f.now); err != nil {
-		t.Fatal(err)
+	raw := must(j.Seal(solve(j.Challenge(), true), f.v, f.key, f.now))
+	if r := f.validator.ValidateBytes(f.v, raw, f.now); r.View() == nil {
+		t.Fatal(r)
 	}
 	if body := f.mine(t, valid); len(body) != block.RewardPaymentCount+1 {
 		t.Fatal("unexpected body", len(body))
@@ -294,7 +292,7 @@ func randomChain(t *testing.T, seed int64, rules protocol.BlockRules) {
 					t.Fatal(err)
 				}
 			}
-			f.pool.Add(tx, f.now)
+			f.pool.AddWithLock(tx, f.now, nil)
 			ts = min(ts+1, f.now+protocol.MaxFutureTimestamp)
 		}
 		before, _, err := f.pool.Snapshot(f.v.Tip())

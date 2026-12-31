@@ -15,7 +15,6 @@ import (
 	"galben.org/node/internal/protocol"
 	"galben.org/node/internal/state"
 	"galben.org/node/internal/transaction"
-	"galben.org/node/internal/validation"
 )
 
 // ErrClock reports a clock that moved back behind the job.
@@ -208,23 +207,8 @@ func checkStake(parent *state.View, height uint64, rules block.Rules, deposits b
 	return nil
 }
 
-// Complete never accepts a block, target or digest supplied by the worker.
-func (j *Job) Complete(nonce Nonce, parent *state.View, v *validation.Validator, signer block.Signer, now uint64) ([]byte, error) {
-	raw, err := j.Seal(nonce, parent, signer, now)
-	if err != nil {
-		return nil, err
-	}
-	r := v.ValidateBytes(parent, raw, now)
-	if r.Err != nil {
-		return nil, r.Err
-	}
-	if r.Status != validation.Valid && r.Status != validation.PendingActivation {
-		return nil, errors.New("candidate not ready")
-	}
-	return raw, nil
-}
-
-// Seal signs the candidate. The caller must validate the returned frame.
+// Seal signs the candidate. It never accepts a block, target or digest supplied
+// by the worker. The caller must validate the returned frame.
 func (j *Job) Seal(nonce Nonce, parent *state.View, signer block.Signer, now uint64) ([]byte, error) {
 	// Struct assignment copies the header, which leaves the template
 	// unchanged.

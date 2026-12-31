@@ -189,7 +189,7 @@ func (f selectionFixture) choose(t *testing.T, slots int, txs ...transaction.Tra
 	t.Helper()
 	pool := mempool.New(must(validation.New(validation.DefaultLimits())), f.v, 1<<20)
 	for _, tx := range txs {
-		if r := pool.Add(tx, 100); r.Status != validation.Valid && r.Status != validation.PendingFunding {
+		if r := pool.AddWithLock(tx, 100, nil); r.Status != validation.Valid && r.Status != validation.PendingFunding {
 			t.Fatal(r)
 		}
 	}

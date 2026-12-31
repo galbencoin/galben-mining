@@ -1,6 +1,6 @@
 # galben-mining
 
-Builds and completes Galben mining jobs using the current blockchain state and pending transactions.
+Builds and seals Galben mining jobs using the current blockchain state and pending transactions.
 
 This repository is an internal Go module of the Galben node (`galben.org/node/internal/mining`).
 
@@ -8,14 +8,14 @@ This repository is an internal Go module of the Galben node (`galben.org/node/in
 
 - Mining job construction and refresh
 - Transaction selection and nonce-based challenges
-- Block sealing and completion
+- Block sealing
 
 ## Job lifecycle
 
 1. `Build` creates a complete candidate for the next height from the parent view, the mempool, the producer public key, a payout address and any signed stake deposits. It pays both the subsidy and the fees to the payout address.
 2. `Job.Challenge` returns the 2,925 header bytes that precede the nonce. This is the only data a worker needs.
 3. `Job.Refresh` reports whether the job must be replaced. That happens when the tip changes, the activation time is reached, the clock moves back before the job timestamp, or the mempool has changed and the refresh interval has elapsed. The interval starts when `Build` receives the time, or when the caller reports the end of construction with `Job.Ready`. `Job.Expired` checks only the tip and the clock. A mempool change does not invalidate a solution already found.
-4. `Job.Complete` receives only the 16-byte nonce. It checks the proof of work, signs the block and validates the result. `Job.Seal` does the same without the final validation, which the caller must then perform.
+4. `Job.Seal` receives only the 16-byte nonce. It checks the proof of work and signs the block. The caller must then validate the result.
 
 The candidate, target and signing key stay on the Go side. A worker cannot supply a block, target or digest.
 
@@ -36,7 +36,7 @@ The pool supplies transactions by fee, then by arrival order. A payment waits fo
 ```text
 view + pool + deposits -> Build -> Job
 Job.Challenge() -> worker searches a nonce -> Nonce
-Nonce -> Job.Seal or Job.Complete -> check work -> sign -> encoded block
+Nonce -> Job.Seal -> check work -> sign -> encoded block
 encoded block -> validation and activation in the ledger
 ```
 
@@ -82,8 +82,8 @@ func mine(view *state.View, pool *mempool.Pool, v *validation.Validator, key *id
 	}
 	var nonce mining.Nonce
 	for !job.Expired(view, now()) {
-		if raw, err := job.Complete(nonce, view, v, key, now()); err == nil {
-			return raw, nil
+		if raw, err := job.Seal(nonce, view, key, now()); err == nil {
+			return raw, v.ValidateBytes(view, raw, now()).Err
 		}
 		for i := block.NonceSize - 1; i >= 0; i-- {
 			nonce[i]++
