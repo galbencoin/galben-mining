@@ -15,15 +15,15 @@ require (
 
 require (
 	galben.org/node/internal/block v1.0.1-0.20261231110328-9d9fbf2eb17b
-	galben.org/node/internal/config v1.0.1-0.20261231202434-c793858b2ef7
-	galben.org/node/internal/genesis v1.0.1-0.20261231202359-f2806e2f3e2c
+	galben.org/node/internal/config v1.0.1-0.20261231221910-8c802c43ac8a
+	galben.org/node/internal/genesis v1.0.1-0.20261231221835-d7df28ce5b9e
 	galben.org/node/internal/identity v1.0.1-0.20261231110106-9d03cf2b693e
-	galben.org/node/internal/mempool v1.0.1-0.20261231202500-8592358ee143
+	galben.org/node/internal/mempool v1.0.1-0.20261231221938-810c9d6f0120
 	galben.org/node/internal/monetary v1.0.1-0.20261230231404-92ba7b7ca69c
 	galben.org/node/internal/poas/asr v1.0.1-0.20261231110254-32e85bacf5c8
 	galben.org/node/internal/poas/pos v1.0.1-0.20261231110128-bfffc92498e7
 	galben.org/node/internal/protocol v1.0.1-0.20261231110221-a9b93eb49032
-	galben.org/node/internal/state v1.0.1-0.20261231202316-759ca82b29b4
+	galben.org/node/internal/state v1.0.1-0.20261231221334-0685ed7be8ac
 	galben.org/node/internal/transaction v1.0.1-0.20261231110247-a8a1b8781993
-	galben.org/node/internal/validation v1.0.1-0.20261231202416-145b8a4b279f
+	galben.org/node/internal/validation v1.0.1-0.20261231221853-fcb0ac154890
 )
