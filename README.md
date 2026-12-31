@@ -48,6 +48,7 @@ The worker is an external process. `galben-daemon` starts `galben-miner` and sen
 | --- | --- | --- |
 | `block.Signer` | Outbound | `*identity.PrivateKey`. The node can also pass an external signer. |
 | `Challenge` and `Nonce` | Values exchanged with a worker | `galben-node` exposes them, and `galben-daemon` connects them to `galben-miner` |
+| `*slog.Logger` in `BuildWithLogger` | Outbound, optional | One `[mining]` message with the size of each job |
 
 | Module | Relation |
 | --- | --- |
